@@ -251,7 +251,31 @@ fn run_get(
         "totp" => decrypted.totp,
         "notes" => decrypted.notes,
         "name" => Some(decrypted.name),
-        other => bail!("Unknown field: {other}"),
+        other => {
+            // Custom field: exact name match first, then case-insensitive.
+            let found = decrypted
+                .fields
+                .iter()
+                .find(|f| f.name == other)
+                .or_else(|| {
+                    decrypted
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(other))
+                });
+            let Some(f) = found else {
+                let custom: Vec<&str> = decrypted.fields.iter().map(|f| f.name.as_str()).collect();
+                bail!(
+                    "Unknown field: {other} (built-in: username, password, totp, notes, name; custom: {})",
+                    if custom.is_empty() {
+                        "none".to_string()
+                    } else {
+                        custom.join(", ")
+                    }
+                );
+            };
+            f.value.clone()
+        }
     };
     if let Some(v) = value {
         println!("{v}");
