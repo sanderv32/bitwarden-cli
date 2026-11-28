@@ -74,6 +74,14 @@ pub struct DecryptedCipher {
     pub password: Option<String>,
     pub notes: Option<String>,
     pub totp: Option<String>,
+    pub fields: Vec<DecryptedField>,
+}
+
+/// A decrypted custom field. Fields without a name are skipped.
+#[derive(Debug)]
+pub struct DecryptedField {
+    pub name: String,
+    pub value: Option<String>,
 }
 
 /// Returns the per-cipher key if `cipher.key` is set, otherwise None.
@@ -119,6 +127,14 @@ pub fn decrypt_cipher(
 
     let notes = crypto::decrypt_optional_string(&cipher.notes, key)?;
 
+    let mut fields = Vec::new();
+    for field in cipher.fields.iter().flatten() {
+        if let Some(name) = crypto::decrypt_optional_string(&field.name, key)? {
+            let value = crypto::decrypt_optional_string(&field.value, key)?;
+            fields.push(DecryptedField { name, value });
+        }
+    }
+
     Ok(DecryptedCipher {
         id: cipher.id.map(|id| id.to_string()),
         name: decrypted_name,
@@ -126,6 +142,7 @@ pub fn decrypt_cipher(
         password,
         notes,
         totp,
+        fields,
     })
 }
 
