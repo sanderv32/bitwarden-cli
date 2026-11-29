@@ -23,6 +23,63 @@ pub enum AuthError {
     AuthFailed(String),
     #[error("server did not return encryption key")]
     MissingKey,
+    #[error("access token is not a valid JWT with a `sub` claim")]
+    InvalidToken,
+}
+
+/// Extracts the account UUID (`sub` claim) from a Bitwarden access token.
+/// The token is not verified; it only came from our own keychain entry.
+///
+/// # Errors
+/// Returns [`AuthError::InvalidToken`] if the token isn't a three-part JWT
+/// with a base64url JSON payload containing a string `sub`.
+pub fn user_id_from_access_token(token: &str) -> Result<String, AuthError> {
+    use base64::Engine;
+    let mut parts = token.split('.');
+    let (Some(_), Some(payload), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(AuthError::InvalidToken);
+    };
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .map_err(|_| AuthError::InvalidToken)?;
+    let claims: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| AuthError::InvalidToken)?;
+    claims
+        .get("sub")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or(AuthError::InvalidToken)
+}
+
+#[cfg(test)]
+mod jwt_tests {
+    use super::*;
+    use base64::Engine;
+
+    fn jwt(payload: &str) -> String {
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!("{}.{}.sig", enc.encode("{}"), enc.encode(payload))
+    }
+
+    #[test]
+    fn extracts_sub() {
+        let t = jwt(r#"{"sub":"3f2b4c1e-0000-4000-8000-000000000001","exp":1}"#);
+        assert_eq!(
+            user_id_from_access_token(&t).ok().as_deref(),
+            Some("3f2b4c1e-0000-4000-8000-000000000001")
+        );
+    }
+
+    #[test]
+    fn rejects_bad_tokens() {
+        assert!(user_id_from_access_token("not-a-jwt").is_err());
+        assert!(user_id_from_access_token("a.!!!.c").is_err());
+        assert!(user_id_from_access_token(&jwt(r#"{"exp":1}"#)).is_err());
+        assert!(user_id_from_access_token(&jwt(r#"{"sub":5}"#)).is_err());
+        assert!(user_id_from_access_token(&format!("{}.extra", jwt("{}"))).is_err());
+    }
 }
 
 /// Prelogin request body

@@ -21,6 +21,11 @@ pub struct Args {
     #[arg(long, default_value_t = 15)]
     pub session_timeout: u64,
 
+    /// Don't try Touch ID unlock through the Bitwarden desktop app when the
+    /// session has idled out; go straight to the master-password prompt.
+    #[arg(long, env = "BW_NO_BIOMETRIC")]
+    pub no_biometric: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
