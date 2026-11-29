@@ -32,6 +32,13 @@ cargo run -- --email user@example.com sync    # force-refresh the vault cache
 cargo run -- --email user@example.com logout  # revoke refresh token, clear session + vault cache
 cargo run -- --email user@example.com device rotate  # regenerate the persisted device UUID
 
+# When the session has idled out, Touch ID via the Bitwarden desktop app is
+# tried before the password prompt. Opt out with --no-biometric / BW_NO_BIOMETRIC=1.
+cargo run -- --email user@example.com --no-biometric list
+
+# Live check of the desktop IPC protocol (needs the desktop app running; no Touch ID prompt):
+cargo test --lib -- --ignored live_desktop --nocapture
+
 # Email can also come from BW_USERNAME.
 export BW_USERNAME=user@example.com
 cargo run -- login
@@ -80,7 +87,8 @@ cargo fmt -- --check # Check formatting without modifying
   - `authenticate_password()`: password + 2FA auth against `/connect/token`
   - `refresh_access_token()`: uses the stored refresh token to renew an expired access token
   - `revoke_refresh_token()`: best-effort `POST /connect/revocation`, invoked from `logout`
-  - `AuthError` variants: `Http`, `Api { context, status, body }`, `Parse { context, source, body }`, `AuthFailed`, `MissingKey`
+  - `AuthError` variants: `Http`, `Api { context, status, body }`, `Parse { context, source, body }`, `AuthFailed`, `MissingKey`, `InvalidToken`
+  - `user_id_from_access_token()`: reads the account UUID (`sub`) from the access-token JWT (unverified), used for desktop unlock
 
 - **crypto.rs**: Cryptographic operations using `bitwarden-crypto`. Returns `Result<_, CryptoError>`.
   - `derive_master_key()`, `hash_password()`
@@ -91,6 +99,13 @@ cargo fmt -- --check # Check formatting without modifying
   - `fetch_vault()`: pulls the encrypted vault from `/sync`, rejects response bodies larger than `MAX_SYNC_BYTES` (50 MB) to bound memory on a hostile/misbehaving server
   - `cipher_key()`, `decrypt_cipher()`: honour per-cipher keys when set, fall back to the user key
   - `VaultError` variants: `Http` (`reqwest::Error`), `Api { status, body }`, `BodyTooLarge(u64)`, `Parse(serde_json::Error)`, `Crypto(CryptoError)`, `MissingName`
+
+- **desktop.rs**: Touch ID unlock through the Bitwarden desktop app (desktop >= 2026.9.0, macOS). Returns `Result<_, DesktopError>`.
+  - Spawns `desktop_proxy --client=cli` (`/Applications/Bitwarden.app/Contents/MacOS/`, or `$BITWARDEN_DESKTOP_PROXY_PATH`) and speaks native-messaging frames (4-byte native-endian length + JSON, max 1 MiB) on its stdio — same transport as the official CLI
+  - `ProxyBackend` implements `bitwarden_ipc::CommunicationBackend`; `bitwarden-ipc` (git dep on `bitwarden/sdk-internal`, pinned rev, `test-support` feature for the re-exports) provides the Noise_NN session + RPC layer
+  - `unlock_user_key(user_id)`: discover (version check) → `GetBiometricsStatus` → `UnlockBiometrics` (60s for the Touch ID dialog). RPC structs are mirrored from sdk-internal's wasm-only `bitwarden-shared-unlock/src/wasm/biometrics.rs`
+  - Noise_NN is unauthenticated, so the caller (`main.rs::desktop_unlock`) only accepts a key equal to the one already cached in the keychain
+  - `DesktopError` variants: `Unsupported`, `ProxyNotFound`, `Spawn`, `NotConnected`, `UnsupportedVersion`, `NotEnabled`, `Cancelled`, `Timeout`, `Request`, `InvalidKey`
 
 - **session.rs**: Persistent session + vault caching. Returns `Result<_, SessionError>`.
   - `load_session` / `save_session` / `clear_session`: session tokens + base64-encoded user key stored in the OS keychain via the `keyring` crate
@@ -125,6 +140,7 @@ cargo fmt -- --check # Check formatting without modifying
 - **serde/serde_json** (v1.0): JSON serialization
 - **zeroize** (v1): Zeroizes the master password and derived hash in memory once dropped
 - **sha2** (v0.10): Sha256 for deriving the per-account vault cache filename suffix
+- **bitwarden-ipc** (git, `bitwarden/sdk-internal`): SDK IPC (Noise + RPC) for desktop Touch ID unlock. Licensed GPL-3.0-only OR Bitwarden SDK License
 
 ### Command Dispatch
 
@@ -146,7 +162,8 @@ cargo fmt -- --check # Check formatting without modifying
    - If `access_token_expired()`, try `auth::refresh_access_token(refresh_token, …)`.
    - On refresh failure, or if there's no refresh token, fall through to a full login.
    - Otherwise touch `last_used_at`, resave, and return.
-3. Otherwise (no session or expired) run `full_auth()`.
+3. If the session idled out and `--no-biometric` is not set, `desktop_unlock()` asks the desktop app for Touch ID (account id = JWT `sub` via `auth::user_id_from_access_token`). If it returns the same user key as the cached one, the session continues as in step 2; any failure falls through to step 4 (a one-line note on stderr, silent if the desktop app isn't installed).
+4. Otherwise (no session, or idled out without desktop unlock) run `full_auth()`.
 
 ### `full_auth` (fresh login)
 

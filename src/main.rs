@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use lib::{
     args::{Args, Command, DeviceAction},
-    auth, crypto,
+    auth, crypto, desktop,
     session::{self, SessionData},
     two_factor_mapping::TwoFactor,
     vault,
@@ -144,67 +144,110 @@ async fn full_auth(
     .context("building session data")
 }
 
+/// Full login, persisted. Returns the live (`access_token`, `user_key`) pair.
+async fn fresh_login(
+    args: &Args,
+    email: &str,
+    identity_url: &str,
+    device_id: &str,
+) -> Result<(String, SymmetricCryptoKey)> {
+    let fresh = full_auth(args, email, identity_url, device_id).await?;
+    session::save_session(&fresh).context("saving session")?;
+    let key = fresh.user_key().context("decoding user key")?;
+    Ok((fresh.access_token, key))
+}
+
+/// Asks the Bitwarden desktop app to confirm presence with Touch ID. Returns
+/// true only if the desktop released the same user key we already hold: the
+/// IPC channel is unauthenticated, so the cached key is the trust anchor.
+/// Every failure is non-fatal and just means "fall back to the password".
+async fn desktop_unlock(stored: &SessionData) -> bool {
+    let user_id = match auth::user_id_from_access_token(&stored.access_token) {
+        Ok(id) => id,
+        Err(e) => {
+            info!("Skipping desktop unlock: {e}");
+            return false;
+        }
+    };
+    match desktop::unlock_user_key(&user_id).await {
+        Ok(key) => match stored.user_key() {
+            Ok(cached) if cached.to_encoded().as_ref() == key.to_encoded().as_ref() => {
+                info!("Unlocked via Bitwarden desktop");
+                true
+            }
+            _ => {
+                eprintln!("Bitwarden desktop returned a different key; ignoring it");
+                false
+            }
+        },
+        Err(e @ (desktop::DesktopError::ProxyNotFound | desktop::DesktopError::Unsupported)) => {
+            info!("Skipping desktop unlock: {e}");
+            false
+        }
+        Err(e) => {
+            eprintln!("Desktop unlock unavailable: {e}");
+            false
+        }
+    }
+}
+
 /// Resolve to a live (`access_token`, `user_key`) pair, either from a stored session
 /// (refreshing the `access_token` if needed) or by prompting for full re-auth.
+/// An idled-out session can be revived by Touch ID through the desktop app.
 async fn acquire_session(
     args: &Args,
     email: &str,
     identity_url: &str,
     device_id: &str,
 ) -> Result<(String, SymmetricCryptoKey)> {
-    if let Some(mut stored) = session::load_session(email).context("loading stored session")? {
-        if stored
-            .is_valid(args.session_timeout)
-            .context("checking session validity")?
-        {
-            if stored
-                .access_token_expired()
-                .context("checking access token expiry")?
-            {
-                if let Some(rt) = stored.refresh_token.clone() {
-                    match auth::refresh_access_token(&rt, identity_url, device_id).await {
-                        Ok(refreshed) => {
-                            info!("Access token refreshed");
-                            stored.access_token = refreshed.access_token;
-                            if refreshed.refresh_token.is_some() {
-                                stored.refresh_token = refreshed.refresh_token;
-                            }
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .context("reading system clock")?
-                                .as_secs();
-                            stored.access_token_expires_at = now + u64::from(refreshed.expires_in);
-                        }
-                        Err(e) => {
-                            eprintln!("Session refresh failed ({e}), falling back to full login");
-                            let fresh = full_auth(args, email, identity_url, device_id).await?;
-                            session::save_session(&fresh).context("saving session")?;
-                            let key = fresh.user_key().context("decoding user key")?;
-                            return Ok((fresh.access_token, key));
-                        }
-                    }
-                } else {
-                    let fresh = full_auth(args, email, identity_url, device_id).await?;
-                    session::save_session(&fresh).context("saving session")?;
-                    let key = fresh.user_key().context("decoding user key")?;
-                    return Ok((fresh.access_token, key));
-                }
-            }
-            let key = stored.user_key().context("decoding stored user key")?;
-            stored.touch().context("touching session timestamp")?;
-            session::save_session(&stored).context("saving session")?;
-            return Ok((stored.access_token, key));
-        }
+    let Some(mut stored) = session::load_session(email).context("loading stored session")? else {
+        return fresh_login(args, email, identity_url, device_id).await;
+    };
+
+    if !stored
+        .is_valid(args.session_timeout)
+        .context("checking session validity")?
+    {
         info!(
             "Stored session expired (idle timeout {}m)",
             args.session_timeout
         );
+        if args.no_biometric || !desktop_unlock(&stored).await {
+            return fresh_login(args, email, identity_url, device_id).await;
+        }
     }
 
-    let fresh = full_auth(args, email, identity_url, device_id).await?;
-    session::save_session(&fresh).context("saving session")?;
-    let key = fresh.user_key().context("decoding user key")?;
-    Ok((fresh.access_token, key))
+    if stored
+        .access_token_expired()
+        .context("checking access token expiry")?
+    {
+        let Some(rt) = stored.refresh_token.clone() else {
+            return fresh_login(args, email, identity_url, device_id).await;
+        };
+        match auth::refresh_access_token(&rt, identity_url, device_id).await {
+            Ok(refreshed) => {
+                info!("Access token refreshed");
+                stored.access_token = refreshed.access_token;
+                if refreshed.refresh_token.is_some() {
+                    stored.refresh_token = refreshed.refresh_token;
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .context("reading system clock")?
+                    .as_secs();
+                stored.access_token_expires_at = now + u64::from(refreshed.expires_in);
+            }
+            Err(e) => {
+                eprintln!("Session refresh failed ({e}), falling back to full login");
+                return fresh_login(args, email, identity_url, device_id).await;
+            }
+        }
+    }
+
+    let key = stored.user_key().context("decoding stored user key")?;
+    stored.touch().context("touching session timestamp")?;
+    session::save_session(&stored).context("saving session")?;
+    Ok((stored.access_token, key))
 }
 
 /// Loads the vault: force-fetch on `Sync`, use a fresh cache when available,

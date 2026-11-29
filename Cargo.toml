@@ -36,4 +36,10 @@ thiserror = "2"
 anyhow = "1"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 sha2 = "0.10"
+# SDK IPC (Noise-encrypted RPC) used to request Touch ID unlock from the
+# Bitwarden desktop app. Not published on crates.io; pinned to a reviewed rev.
+# `test-support` only widens re-exports (CommunicationBackend,
+# NoiseCryptoProvider, SessionRepository) that a custom transport needs.
+# Licence: GPL-3.0-only OR Bitwarden SDK License.
+bitwarden-ipc = { git = "https://github.com/bitwarden/sdk-internal", rev = "3dd0ef5c866cae13775848e3fde58720d6ad16ec", features = ["test-support"] }
 
