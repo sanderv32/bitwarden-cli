@@ -2,7 +2,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use bitwarden_api_api::models::CipherDetailsResponseModel;
 use bitwarden_crypto::{Kdf, SymmetricCryptoKey};
 use clap::{CommandFactory, Parser};
-use std::io::{self, Write, stdin, stdout};
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::num::NonZero;
 use thiserror::Error;
 use tracing::info;
@@ -20,24 +21,54 @@ use lib::{
 pub enum InputError {
     #[error("Incorrect input")]
     IncorrectInput(#[from] io::Error),
+    #[error(
+        "no terminal available to prompt for credentials; run `bw login` from an interactive \
+         shell first to cache a session (see --session-timeout)"
+    )]
+    NoTerminal(#[source] io::Error),
 }
 
+#[cfg(unix)]
+const TTY_IN: &str = "/dev/tty";
+#[cfg(unix)]
+const TTY_OUT: &str = "/dev/tty";
+#[cfg(windows)]
+const TTY_IN: &str = "CONIN$";
+#[cfg(windows)]
+const TTY_OUT: &str = "CONOUT$";
+
+/// Opens the controlling terminal directly, so prompts still reach the user when
+/// stdin/stdout are redirected (e.g. `pw=$(bw get id/password)` in a script).
+fn open_tty() -> Result<(File, File), InputError> {
+    let reader = File::open(TTY_IN).map_err(InputError::NoTerminal)?;
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(TTY_OUT)
+        .map_err(InputError::NoTerminal)?;
+    Ok((reader, writer))
+}
+
+/// Visible line input read from the tty. Goes through rpassword (with every
+/// character echoed) rather than `read_line`, because rpassword puts the tty in
+/// a known mode and accepts both `\r` and `\n` as Enter. A plain `read_line`
+/// hangs when the caller left the terminal in raw mode, where Enter sends `\r`.
 fn input(label: &str) -> Result<String, InputError> {
-    let mut s = String::new();
-    print!("{label}: ");
-    let _ = stdout().flush();
-    stdin().read_line(&mut s)?;
+    drop(open_tty()?);
+    let config = rpassword::ConfigBuilder::new()
+        .password_feedback_partial_mask('*', usize::MAX)
+        .build();
+    let s = rpassword::prompt_password_with_config(format!("{label}: "), config)?;
     Ok(s.trim().to_string())
 }
 
 fn password(label: &str) -> Result<Zeroizing<String>, InputError> {
-    print!("{label}: ");
-    let _ = stdout().flush();
+    // Fail with a clear error up front; rpassword itself also reads/writes the tty.
+    drop(open_tty()?);
     let config = rpassword::ConfigBuilder::new()
         .password_feedback_mask('*')
         .build();
 
-    let password = rpassword::read_password_with_config(config)?;
+    let password = rpassword::prompt_password_with_config(format!("{label}: "), config)?;
     Ok(Zeroizing::new(password))
 }
 
